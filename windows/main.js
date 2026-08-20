@@ -1,6 +1,6 @@
-// main.js — the Electron main process: the Windows counterpart of AppDelegate
-// in main.swift. It owns the transparent click-through overlay, the brain
-// panel, the tray menu, and the permission-free environment senses.
+// main.js — the Electron main process: the Windows/Linux counterpart of
+// AppDelegate in main.swift. It owns the transparent click-through overlay,
+// the brain panel, the tray menu, and the permission-free environment senses.
 //
 // AppKit -> Electron/Win32 mapping:
 //   NSPanel .borderless + ignoresMouseEvents -> BrowserWindow transparent,
@@ -8,20 +8,27 @@
 //   NSStatusItem                             -> Tray
 //   NSEvent.mouseLocation                    -> screen.getCursorScreenPoint()
 //   CGEventSource idle                       -> powerMonitor.getSystemIdleTime()
-//   CGWindowListCopyWindowInfo               -> win32.listWindows (see win32.js)
+//   CGWindowListCopyWindowInfo               -> platform.listWindows
 //   NSScreen.screens                         -> screen.getAllDisplays()
 
 import { app, BrowserWindow, Tray, Menu, screen, ipcMain, powerMonitor, nativeImage }
   from 'electron';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadBrainData } from './src/data.js';
 import { circadianActivity, ThermalTempo } from './src/environment.js';
-import { listWindows, pollMouseButtons, win32Available } from './src/win32.js';
+import {
+  LANGUAGE_MODES, createTranslator, normalizeLanguageMode, resolveLanguage,
+} from './src/i18n.js';
+import * as win32 from './src/win32.js';
+import * as linux from './src/linux.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEBUG = !!process.env.DESKTOPFLY_DEBUG;
+const platform = process.platform === 'linux' ? linux : win32;
+const platformName = process.platform === 'linux' ? 'linux/X11' : 'Windows';
 
 let overlay = null;
 let brain = null;
@@ -37,7 +44,68 @@ let mouseMovedAt = 0;
 const thermal = new ThermalTempo();
 
 let brainData = null;
-let dataInfo = 'no data — run etl.py';
+let dataInfo = null;
+let languageMode = 'auto';
+let languageFile = null;
+let activeLanguage = 'en';
+let translate = createTranslator(activeLanguage);
+
+function t(key, values) { return translate(key, values); }
+
+function systemLocales() {
+  try {
+    const preferred = typeof app.getPreferredSystemLanguages === 'function'
+      ? app.getPreferredSystemLanguages() : [];
+    const locale = typeof app.getLocale === 'function' ? app.getLocale() : '';
+    return [...preferred, locale];
+  } catch {
+    return [];
+  }
+}
+
+function updateLanguage() {
+  activeLanguage = resolveLanguage(languageMode, systemLocales());
+  translate = createTranslator(activeLanguage);
+}
+
+function loadLanguageMode() {
+  languageFile = path.join(app.getPath('userData'), 'language.json');
+  try {
+    const saved = JSON.parse(fs.readFileSync(languageFile, 'utf8'));
+    languageMode = normalizeLanguageMode(saved.mode);
+  } catch {
+    languageMode = 'auto';
+  }
+  updateLanguage();
+}
+
+function saveLanguageMode() {
+  try {
+    fs.mkdirSync(path.dirname(languageFile), { recursive: true });
+    fs.writeFileSync(languageFile, `${JSON.stringify({ mode: languageMode })}\n`);
+  } catch {
+    // A read-only profile should not prevent the tray menu from working.
+  }
+}
+
+function setLanguageMode(mode) {
+  if (!LANGUAGE_MODES.includes(mode)) return;
+  languageMode = mode;
+  saveLanguageMode();
+  updateLanguage();
+  if (tray) {
+    tray.setToolTip(t('trayTip'));
+    refreshTray();
+  }
+  if (brain && !brain.isDestroyed()) {
+    brain.setTitle(t('brainTitle'));
+    send(brain, 'language', activeLanguage);
+  }
+}
+
+function dataInfoLabel() {
+  return dataInfo ? t('dataInfo', dataInfo) : t('noData');
+}
 
 // The overlay spans every display, so the fly can walk and fly from one
 // monitor to the next the way it crosses any other part of the desktop.
@@ -118,7 +186,7 @@ function createBrain(d) {
     y: d.workArea.y + d.workArea.height - H - 18,
     width: W,
     height: H,
-    title: 'Fly Brain — FlyWire v783 (click = stimulate)',
+    title: t('brainTitle'),
     backgroundColor: '#080a10',
     skipTaskbar: true,
     alwaysOnTop: true,
@@ -162,46 +230,59 @@ function send(win, channel, payload) {
 function buildTrayMenu() {
   const multi = screen.getAllDisplays().length > 1;
   return Menu.buildFromTemplate([
-    { label: 'Desktop Fly', enabled: false },
-    { label: dataInfo, enabled: false },
+    { label: t('appName'), enabled: false },
+    { label: dataInfoLabel(), enabled: false },
     { type: 'separator' },
     {
-      label: paused ? 'Resume' : 'Pause',
+      label: paused ? t('resume') : t('pause'),
       click: () => { paused = !paused; send(overlay, 'cmd', { name: 'pause', value: paused }); refreshTray(); },
     },
     {
-      label: 'Show/Hide Brain',
+      label: t('showBrain'),
       click: () => {
         if (!brain) return;
         brainVisible = !brainVisible;
         if (brainVisible) brain.show(); else brain.hide();
       },
     },
-    { label: 'Escape Test (loom)', click: () => send(overlay, 'cmd', { name: 'escapeTest' }) },
+    { label: t('escapeTest'), click: () => send(overlay, 'cmd', { name: 'escapeTest' }) },
     {
       // Same electrode as clicking the cluster in the brain window, without
       // having to aim at a rotating point cloud.
-      label: 'Stimulate Neurons',
+      label: t('stimulate'),
       submenu: [
-        ['Grooming — DNg11', 'groom'],
-        ['Walk forward — DNp09', 'walk'],
-        ['Backward walk — MDN', 'backward'],
-        ['Escape takeoff — giant fiber DNp01', 'escape'],
-        ['Raise wings — DNp02/04/11', 'wings'],
-        ['Startle — sensory (tap)', 'tap'],
-        ['Steer left — DNa left', 'steerLeft'],
-        ['Steer right — DNa right', 'steerRight'],
-      ].map(([label, group]) => ({
-        label,
+        ['groom', 'groom'],
+        ['walk', 'walk'],
+        ['backward', 'backward'],
+        ['escape', 'escape'],
+        ['wings', 'wings'],
+        ['tap', 'tap'],
+        ['steerLeft', 'steerLeft'],
+        ['steerRight', 'steerRight'],
+      ].map(([key, group]) => ({
+        label: t(key),
         click: () => send(overlay, 'cmd', { name: 'stim', group }),
       })),
     },
-    ...(multi ? [{ label: 'Send Fly to Next Display', click: sendFlyToNextDisplay }] : []),
-    { label: 'Add Fly', click: () => send(overlay, 'cmd', { name: 'addFly' }) },
-    { label: 'Remove Fly', click: () => send(overlay, 'cmd', { name: 'removeFly' }) },
-    { label: 'Scare Flies', click: () => send(overlay, 'cmd', { name: 'scareAll' }) },
+    ...(multi ? [{ label: t('nextDisplay'), click: sendFlyToNextDisplay }] : []),
+    { label: t('addFly'), click: () => send(overlay, 'cmd', { name: 'addFly' }) },
+    { label: t('removeFly'), click: () => send(overlay, 'cmd', { name: 'removeFly' }) },
+    { label: t('scare'), click: () => send(overlay, 'cmd', { name: 'scareAll' }) },
+    {
+      label: t('language'),
+      submenu: [
+        ['auto', 'languageAuto'],
+        ['zh', 'languageZh'],
+        ['en', 'languageEn'],
+      ].map(([mode, key]) => ({
+        label: t(key),
+        type: 'radio',
+        checked: languageMode === mode,
+        click: () => setLanguageMode(mode),
+      })),
+    },
     { type: 'separator' },
-    { label: 'Quit', click: () => { app.isQuitting = true; app.quit(); } },
+    { label: t('quit'), click: () => { app.isQuitting = true; app.quit(); } },
   ]);
 }
 
@@ -232,7 +313,7 @@ function publishGeometry() {
   const b = overlay.getBounds();
   const want = virtualBounds();
   if (DEBUG && (b.width !== want.width || b.height !== want.height)) {
-    process.stderr.write(`overlay clamped by Windows: wanted ${want.width}x${want.height}, `
+    process.stderr.write(`overlay bounds adjusted by ${platformName}: wanted ${want.width}x${want.height}, `
       + `got ${b.width}x${b.height}
 `);
   }
@@ -248,6 +329,23 @@ function placeBrain() {
                     d.workArea.y + d.workArea.height - H - 18);
 }
 
+function screenPointToDip(point) {
+  if (process.platform === 'win32' && screen.screenToDipPoint) {
+    return screen.screenToDipPoint(point);
+  }
+  if (process.platform !== 'linux') return point;
+  // X11 tools report physical pixels while Electron normally exposes DIP.
+  // At scaleFactor 1 this is a no-op; for scaled displays convert relative to
+  // the display origin without affecting the virtual-desktop coordinates.
+  const display = screen.getDisplayNearestPoint(point);
+  const scale = display?.scaleFactor || 1;
+  if (scale === 1) return point;
+  return {
+    x: display.bounds.x + (point.x - display.bounds.x * scale) / scale,
+    y: display.bounds.y + (point.y - display.bounds.y * scale) / scale,
+  };
+}
+
 // ---- environment senses ----
 
 // 30 Hz: cursor, taps, typing, circadian hour, idleness, thermal tempo
@@ -260,7 +358,7 @@ function pollAmbient() {
   if (moved) mouseMovedAt = now;
   prevCursor = cursor;
 
-  const buttons = pollMouseButtons();
+  const buttons = platform.pollMouseButtons();
   if (buttons.left || buttons.right) {
     mouseMovedAt = now;
     // a global click = a tap on the fly's substrate -> sensory pathway
@@ -293,10 +391,10 @@ function pollWindows() {
   const ledges = [];
   const newWindows = [];
 
-  for (const w of listWindows(process.pid)) {
-    // Win32 reports physical pixels; Electron's geometry is in DIP
-    const tlp = screen.screenToDipPoint({ x: w.left, y: w.top });
-    const brp = screen.screenToDipPoint({ x: w.right, y: w.bottom });
+  for (const w of platform.listWindows(process.pid)) {
+    // Platform backends report physical pixels; Electron's geometry is in DIP.
+    const tlp = screenPointToDip({ x: w.left, y: w.top });
+    const brp = screenPointToDip({ x: w.right, y: w.bottom });
     const tl = toScene(tlp.x, tlp.y);
     const br = toScene(brp.x, brp.y);
 
@@ -327,13 +425,17 @@ app.setAppUserModelId('com.desktopfly.windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
 app.whenReady().then(() => {
+  loadLanguageMode();
   brainData = loadBrainData();
   if (brainData) {
-    dataInfo = `FlyWire v783 · ${brainData.points.points.length} somas · `
-      + `circuit ${brainData.circuit.neurons.length}n/${brainData.circuit.edges.length}e`;
+    dataInfo = {
+      points: brainData.points.points.length,
+      neurons: brainData.circuit.neurons.length,
+      edges: brainData.circuit.edges.length,
+    };
   }
-  if (!win32Available()) {
-    process.stderr.write('win32: running without window terrain (koffi unavailable)\n');
+  if (!platform.linuxAvailable?.() && !platform.win32Available?.()) {
+    process.stderr.write(`${platformName}: some desktop senses are unavailable\n`);
   }
 
   desktop = virtualBounds();
@@ -344,7 +446,7 @@ app.whenReady().then(() => {
   if (brainData) brain = createBrain(screen.getPrimaryDisplay());
 
   tray = new Tray(nativeImage.createFromPath(path.join(HERE, 'assets', 'tray.png')));
-  tray.setToolTip('Desktop Fly');
+  tray.setToolTip(t('trayTip'));
   refreshTray();
 
   mouseTimer = setInterval(pollAmbient, 1000 / 30);
@@ -357,6 +459,7 @@ app.whenReady().then(() => {
 });
 
 ipcMain.handle('brain-data', () => brainData);
+ipcMain.handle('language', () => activeLanguage);
 ipcMain.on('spikes', (_e, list) => send(brain, 'spikes', list));
 ipcMain.on('stimulate', (_e, req) => send(overlay, 'stimulate', req));
 
@@ -365,4 +468,5 @@ app.on('before-quit', () => {
   app.isQuitting = true;
   clearInterval(mouseTimer);
   clearInterval(windowTimer);
+  linux.stopInputMonitor();
 });
